@@ -25,6 +25,7 @@
 #include "ws_settings.h"    /* weather-station fork: its own settings */
 #include "altitude.h"       /* weather-station fork: for pressure at sea level */
 #include "ota_guard.h"      /* weather-station fork: signed updates, rollback */
+#include "sd_card.h"        /* weather-station fork: a lasting copy of the readings */
 
 static const char *TAG = "canflight";
 
@@ -95,6 +96,7 @@ void app_main(void)
 
     readings_store_init();  /* weather-station fork: before outdoor_link_start() feeds it */
     indoor_start();         /* weather-station fork */
+    sd_card_start();        /* weather-station fork: after the store; mounts ~20 s later */
     err = wifi_mgr_start();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Wi-Fi init failed: %s", esp_err_to_name(err));

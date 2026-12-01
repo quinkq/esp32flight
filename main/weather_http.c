@@ -45,6 +45,7 @@
 #include "indoor.h"
 #include "outdoor_link.h"
 #include "readings_store.h"
+#include "sd_card.h"
 #include "sdkconfig.h"
 #include "settings.h"
 #include "web_server.h"
@@ -90,7 +91,7 @@ static const char OUTDOOR_HTML[] =
 "<h3>Outdoor unit</h3>"
 "<div id='st' class='st'>&hellip;</div>"
 "<div id='cards' class='cards'></div>"
-"<p id='frame'></p><p id='counts'></p>"
+"<p id='frame'></p><p id='counts'></p><p id='sd'></p>"
 "<h3>Recent events</h3><table id='ev'></table>"
 "<h3>Outdoor unit firmware</h3>"
 "<p id='fw_st'>&hellip;</p>"
@@ -143,6 +144,13 @@ static const char OUTDOOR_HTML[] =
 "if(u.state=='done')return '<span class=ok>Build '+u.build+' installed</span> ('+dur(u.since_s)+' ago).';"
 "if(u.state=='failed')return '<span class=bad>Build '+u.build+' failed:</span> '+esc(u.why);"
 "return 'Build '+u.build+' cancelled.';}"
+"function sdst(s){if(!s)return '';"
+"if(s.state=='ok')return 'SD card: <span class=ok>OK</span> &middot; '+(s.free_mb/1024).toFixed(1)+' GB free &middot; last copy '"
+"+(s.copied_s_ago==null?'not yet':dur(s.copied_s_ago)+' ago');"
+"const t={starting:'checking...',none:'none',"
+"unreadable:'<span class=bad>cannot be used</span> ('+esc(s.why||'')+'): it needs FAT32, formatted on a PC',"
+"failed:'<span class=bad>failed</span> ('+esc(s.why||'')+'): trying again every 5 min'};"
+"return 'SD card: '+(t[s.state]||esc(s.state));}"
 "async function upload(){const f=$('fw').files[0];if(!f){$('fw_msg').textContent='choose the .bin first';return;}"
 "$('fw_msg').textContent='uploading...';let r;"
 "try{r=await fetch('/api/outdoor/firmware',{method:'POST',body:f});}catch(e){$('fw_msg').textContent='display not reachable';return;}"
@@ -150,6 +158,7 @@ static const char OUTDOOR_HTML[] =
 "async function cancelFw(){try{await fetch('/api/outdoor/firmware',{method:'DELETE'});}catch(e){}$('fw_msg').textContent='';tick();}"
 "async function tick(){"
 "let d;try{d=await (await fetch('/api/outdoor')).json();}catch(e){$('st').textContent='display not reachable';return;}"
+"$('sd').innerHTML=sdst(d.sd);"
 "$('fw_st').innerHTML=fwst(d.update);$('fw_x').style.display=d.update&&d.update.state=='waiting'?'':'none';"
 "if(!d.running){$('st').innerHTML='<span class=bad>&#9679; link off</span> (switched off, not paired, or not in this build: see the settings below)';return;}"
 "let s='<span class='+d.status.replace(' ','')+'>&#9679; '+d.status+'</span>';"
@@ -247,6 +256,43 @@ static const char *ota_state_name(outdoor_ota_state_t s)
     }
 }
 
+static const char *sd_state_name(sd_card_state_t s)
+{
+    switch (s) {
+    case SD_CARD_NONE:
+        return "none";
+    case SD_CARD_UNREADABLE:
+        return "unreadable";
+    case SD_CARD_OK:
+        return "ok";
+    case SD_CARD_FAILED:
+        return "failed";
+    default:
+        return "starting";
+    }
+}
+
+/* the SD card's state, in /api/outdoor (for the page) and /api/readings */
+static void add_sd(cJSON *root)
+{
+    sd_card_info_t sd;
+    sd_card_info(&sd);
+    cJSON *o = cJSON_AddObjectToObject(root, "sd");
+    cJSON_AddStringToObject(o, "state", sd_state_name(sd.state));
+    if (sd.state == SD_CARD_OK) {
+        cJSON_AddNumberToObject(o, "free_mb", sd.free_mb);
+        cJSON_AddNumberToObject(o, "total_mb", sd.total_mb);
+    }
+    if (sd.copied_us != 0) {
+        cJSON_AddNumberToObject(o, "copied_s_ago", (double)((esp_timer_get_time() - sd.copied_us) / 1000000));
+    } else {
+        cJSON_AddNullToObject(o, "copied_s_ago");
+    }
+    if (sd.why[0] != '\0') {
+        cJSON_AddStringToObject(o, "why", sd.why);
+    }
+}
+
 static esp_err_t outdoor_api_get(httpd_req_t *req)
 {
     if (!auth_ok(req)) {
@@ -308,6 +354,7 @@ static esp_err_t outdoor_api_get(httpd_req_t *req)
     } else {
         cJSON_AddNullToObject(root, "assets_free_kb");
     }
+    add_sd(root);
 
     outdoor_ota_info_t u;
     outdoor_ota_info(&u);
@@ -440,6 +487,7 @@ static esp_err_t readings_api_get(httpd_req_t *req)
     add_value(st, "written_s_ago", si.written_us != 0, (double)((esp_timer_get_time() - si.written_us) / 1000000));
     add_value(st, "oldest", si.oldest != 0, si.oldest);
     add_value(st, "newest", si.newest != 0, si.newest);
+    add_sd(root);
 
     readings_slot_t s;
     if (readings_store_latest(&s)) {
