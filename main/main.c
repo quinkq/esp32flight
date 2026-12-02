@@ -65,6 +65,7 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_erase());
         ESP_ERROR_CHECK(nvs_flash_init());
     }
+    sd_card_log_early();    /* weather-station fork: the serial log onto the SD card, if switched on */
     settings_load();
     ws_settings_init();     /* weather-station fork */
     ota_guard_start();      /* weather-station fork: after settings_load() */

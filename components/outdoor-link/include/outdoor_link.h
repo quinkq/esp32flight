@@ -108,6 +108,14 @@ size_t outdoor_ota_download_read(uint32_t offset, void *buf, size_t len);
 void outdoor_ota_download_end(bool complete, uint32_t sent);
 
 /* The event log, one event per line: unix time, kind, text, tab-separated.
- * Past 16 KB the file becomes the .old one, so read both, old first. */
+ * Past 16 KB the file becomes the .old one, so read both, old first. With an
+ * SD card the events go to the card instead (sd_card.h). */
 #define OUTDOOR_LOG_PATH     "/assets/outdoor.tsv"
 #define OUTDOOR_LOG_OLD_PATH "/assets/outdoor.old.tsv"
+
+/* The file work (the events into their file, the /assets free-space check)
+ * is done by the link task's housekeeping, unless another task takes it
+ * over: the SD card's, which then calls outdoor_link_io() every few seconds
+ * with the card's events file, or NULL for /assets. */
+void outdoor_link_io_elsewhere(bool yes);
+void outdoor_link_io(const char *events_path);

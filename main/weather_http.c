@@ -6,8 +6,12 @@
  *
  *   GET /outdoor                       the weather station's page: diagnostics, refreshing
  *                                      itself, and the settings form
- *   GET /api/outdoor                   the outdoor unit as the display sees it, JSON
- *   GET /api/outdoor/events?since=T    the event log after unix time T, tab-separated
+ *   GET /api/outdoor                   the outdoor unit as the display sees it, and the SD card, JSON
+ *   GET /api/outdoor/events?since=T    the event log after unix time T, tab-separated (/assets,
+ *                                      then the SD card's files)
+ *   GET /api/sd/log?all=1              the serial log from the SD card: the last ~64 KB, or with
+ *                                      all=1 all of it (~24 h) as a download
+ *   POST /api/sd/log?on=1|0            its switch, saved: on across restarts until switched off
  *   GET /api/readings?raw=1            the newest stored outdoor slot, the indoor sensor's latest
  *                                      sample and the store's state, JSON
  *   GET /api/readings/history?cursor=C&since=T&fmt=json|csv|influx&raw=1
@@ -27,12 +31,15 @@
  */
 #include "weather_http.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "altitude.h"
 #include "calibration.h"
 #include "cJSON.h"
@@ -102,6 +109,13 @@ static const char OUTDOOR_HTML[] =
 "The outdoor unit fetches it at its next wake with the battery at 3.7 V or more, over the Wi-Fi in its secrets, "
 "and gets 3 attempts, an hour apart. Kept in the display's spare firmware slot: it survives a display restart, "
 "a display update replaces it.</div>"
+"<h3>Display log</h3>"
+"<p id='lg'>&hellip;</p>"
+"<p><button type=button id='lg_b' onclick='logSet()'>&hellip;</button> "
+"<a href='/api/sd/log' target='_blank'>latest lines</a> &middot; <a href='/api/sd/log?all=1'>download all</a></p>"
+"<div class=dim>The display's serial log, written to the SD card while switched on: for troubleshooting. "
+"It stays on across restarts until switched off, and keeps about the last 24 hours "
+"(a new file every hour and at every start). Switching it on again starts afresh.</div>"
 "<h3 id='set'>Settings</h3>"
 "<form id='sf' onsubmit='return save(event)'>"
 "<fieldset><legend>Outdoor unit link</legend>"
@@ -151,6 +165,12 @@ static const char OUTDOOR_HTML[] =
 "unreadable:'<span class=bad>cannot be used</span> ('+esc(s.why||'')+'): it needs FAT32, formatted on a PC',"
 "failed:'<span class=bad>failed</span> ('+esc(s.why||'')+'): trying again every 5 min'};"
 "return 'SD card: '+(t[s.state]||esc(s.state));}"
+"let LOG=false;"
+"function lgst(s){const l=s&&s.log;if(!l)return '';LOG=l.on;$('lg_b').textContent=l.on?'Switch off':'Switch on';"
+"return (l.on?'<span class=ok>On</span>':'Off')+' &middot; '+l.files+' file'+(l.files==1?'':'s')+', '"
+"+(l.bytes/1048576).toFixed(1)+' MB'+(l.dropped?' &middot; <span class=bad>'+l.dropped+' lines missed</span>':'')"
+"+(l.on&&s.state!='ok'?' &middot; <span class=bad>waiting for the card</span>':'');}"
+"async function logSet(){try{await fetch('/api/sd/log?on='+(LOG?0:1),{method:'POST'});}catch(e){}tick();}"
 "async function upload(){const f=$('fw').files[0];if(!f){$('fw_msg').textContent='choose the .bin first';return;}"
 "$('fw_msg').textContent='uploading...';let r;"
 "try{r=await fetch('/api/outdoor/firmware',{method:'POST',body:f});}catch(e){$('fw_msg').textContent='display not reachable';return;}"
@@ -158,7 +178,7 @@ static const char OUTDOOR_HTML[] =
 "async function cancelFw(){try{await fetch('/api/outdoor/firmware',{method:'DELETE'});}catch(e){}$('fw_msg').textContent='';tick();}"
 "async function tick(){"
 "let d;try{d=await (await fetch('/api/outdoor')).json();}catch(e){$('st').textContent='display not reachable';return;}"
-"$('sd').innerHTML=sdst(d.sd);"
+"$('sd').innerHTML=sdst(d.sd);$('lg').innerHTML=lgst(d.sd);"
 "$('fw_st').innerHTML=fwst(d.update);$('fw_x').style.display=d.update&&d.update.state=='waiting'?'':'none';"
 "if(!d.running){$('st').innerHTML='<span class=bad>&#9679; link off</span> (switched off, not paired, or not in this build: see the settings below)';return;}"
 "let s='<span class='+d.status.replace(' ','')+'>&#9679; '+d.status+'</span>';"
@@ -291,6 +311,11 @@ static void add_sd(cJSON *root)
     if (sd.why[0] != '\0') {
         cJSON_AddStringToObject(o, "why", sd.why);
     }
+    cJSON *l = cJSON_AddObjectToObject(o, "log");
+    cJSON_AddBoolToObject(l, "on", sd.log_on);
+    cJSON_AddNumberToObject(l, "files", sd.log_files);
+    cJSON_AddNumberToObject(l, "bytes", (double)sd.log_bytes);
+    cJSON_AddNumberToObject(l, "dropped", sd.log_dropped);
 }
 
 static esp_err_t outdoor_api_get(httpd_req_t *req)
@@ -412,7 +437,15 @@ static esp_err_t outdoor_events_get(httpd_req_t *req)
         since = strtoll(val, NULL, 10);
     }
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
-    const char *paths[] = { OUTDOOR_LOG_OLD_PATH, OUTDOOR_LOG_PATH };
+    /* each event is in exactly one of these: /assets before the SD card (or
+     * while it fails), then the card's files for last year and this year */
+    char card_prev[40] = "", card_now[40] = "";
+    const time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    snprintf(card_prev, sizeof(card_prev), SD_CARD_EVENTS_FMT, tm.tm_year + 1900 - 1);
+    snprintf(card_now, sizeof(card_now), SD_CARD_EVENTS_FMT, tm.tm_year + 1900);
+    const char *paths[] = { OUTDOOR_LOG_OLD_PATH, OUTDOOR_LOG_PATH, card_prev, card_now };
     char line[320];                     /* longer than any line the log writes */
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         FILE *f = fopen(paths[i], "r");
@@ -429,6 +462,100 @@ static esp_err_t outdoor_events_get(httpd_req_t *req)
         fclose(f);
     }
     return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+#define LOG_VIEW_BYTES (64 * 1024)      /* GET /api/sd/log without all=1: about the last 64 KB */
+
+/* The serial log from the SD card, oldest first: the latest part, or with
+ * ?all=1 all of it (~24 hours) as a download. */
+static esp_err_t sd_log_get(httpd_req_t *req)
+{
+    if (!auth_ok(req)) {
+        return require_auth(req);
+    }
+    char query[16] = "", v[4];
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    const bool all = httpd_query_key_value(query, "all", v, sizeof(v)) == ESP_OK && strcmp(v, "1") == 0;
+    uint32_t seq[SD_CARD_LOG_KEEP];
+    const size_t n = sd_card_log_files(seq, SD_CARD_LOG_KEEP);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (n == 0) {
+        return httpd_resp_sendstr(req, "No serial log on the SD card: switch it on on the weather station page "
+                                       "(/outdoor), or the card isn't there.\n");
+    }
+    if (all) {
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"display-log.txt\"");
+    }
+    /* where to start: the whole first file, or the newest files' last LOG_VIEW_BYTES */
+    char path[40];
+    size_t first = 0;
+    off_t skip = 0;
+    if (!all) {
+        off_t need = LOG_VIEW_BYTES;
+        for (size_t i = n; i-- > 0;) {
+            struct stat st;
+            sd_card_log_path(seq[i], path, sizeof(path));
+            first = i;
+            if (stat(path, &st) == 0 && st.st_size >= need) {
+                skip = st.st_size - need;
+                break;
+            }
+            need -= stat(path, &st) == 0 ? st.st_size : 0;
+        }
+    }
+    char *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    if (buf == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+    esp_err_t err = ESP_OK;
+    for (size_t i = first; i < n && err == ESP_OK; i++) {
+        sd_card_log_path(seq[i], path, sizeof(path));
+        const int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            continue;                   /* rotated away meanwhile */
+        }
+        bool partial = false;
+        if (i == first && skip > 0) {
+            partial = lseek(fd, skip, SEEK_SET) == skip;   /* the first line there is cut: skipped */
+        }
+        int r;
+        while (err == ESP_OK && (r = read(fd, buf, 4096)) > 0) {
+            int from = 0;
+            if (partial) {
+                const char *nl = memchr(buf, '\n', r);
+                from = nl != NULL ? (int)(nl - buf) + 1 : r;
+                partial = nl == NULL;
+            }
+            if (r > from) {
+                err = httpd_resp_send_chunk(req, buf + from, r - from);
+            }
+        }
+        close(fd);
+    }
+    free(buf);
+    if (err != ESP_OK) {
+        return ESP_FAIL;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+/* The serial log's switch: POST /api/sd/log?on=1 or ?on=0 */
+static esp_err_t sd_log_post(httpd_req_t *req)
+{
+    if (!auth_ok(req)) {
+        return require_auth(req);
+    }
+    char query[16] = "", v[4] = "";
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (httpd_query_key_value(query, "on", v, sizeof(v)) != ESP_OK || (strcmp(v, "0") != 0 && strcmp(v, "1") != 0)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "on=1 or on=0");
+    }
+    const esp_err_t err = sd_card_log_set(v[0] == '1');
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+    }
+    return httpd_resp_sendstr(req, v[0] == '1' ? "on" : "off");
 }
 
 static const char *store_state_name(readings_store_state_t s)
@@ -993,6 +1120,8 @@ void weather_http_register(httpd_handle_t server)
         { .uri = "/api/readings/history", .method = HTTP_GET, .handler = history_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_GET, .handler = ws_settings_api_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_POST, .handler = ws_settings_api_post },
+        { .uri = "/api/sd/log", .method = HTTP_GET, .handler = sd_log_get },
+        { .uri = "/api/sd/log", .method = HTTP_POST, .handler = sd_log_post },
         { .uri = "/api/outdoor/firmware", .method = HTTP_POST, .handler = firmware_post },
         { .uri = "/api/outdoor/firmware", .method = HTTP_DELETE, .handler = firmware_delete },
         { .uri = WS_LINK_OTA_PATH, .method = HTTP_GET, .handler = firmware_get },
