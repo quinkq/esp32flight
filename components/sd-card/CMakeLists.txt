@@ -3,5 +3,6 @@
 idf_component_register(
     SRCS "sd_card.c"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES fatfs esp_timer nvs_flash readings-store outdoor-link
+    REQUIRES readings-store
+    PRIV_REQUIRES fatfs esp_timer nvs_flash outdoor-link
 )

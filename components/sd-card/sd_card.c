@@ -737,6 +737,110 @@ static void sd_task(void *arg)
     }
 }
 
+/* ---- reading the readings back (the web server's task) ---- */
+
+#define READ_SLOTS 96                       /* records per read: one day */
+
+/* a ts's place in its month file; -1 when it isn't in that month or off the grid */
+static int place_of(uint32_t ts, int year, int month)
+{
+    const time_t t = ts;
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    if (tm.tm_year + 1900 != year || tm.tm_mon + 1 != month || tm.tm_sec != 0 || tm.tm_min % 15 != 0) {
+        return -1;
+    }
+    return ((tm.tm_mday - 1) * 24 + tm.tm_hour) * 4 + tm.tm_min / 15;
+}
+
+static esp_err_t read_month(int year, int month, uint32_t since, uint32_t before, readings_fn fn, void *ctx)
+{
+    char path[32];
+    snprintf(path, sizeof(path), ROOT_DIR "/%04d/%02d.BIN", year, month);
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    readings_slot_t *buf = heap_caps_malloc(READ_SLOTS * sizeof(*buf), MALLOC_CAP_SPIRAM);
+    if (buf == NULL) {
+        close(fd);
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = ESP_OK;
+    for (int place = 0; err == ESP_OK && place < MONTH_SLOTS;) {
+        const ssize_t got = read(fd, buf, READ_SLOTS * sizeof(*buf));
+        if (got < 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        const int n = (int)(got / (ssize_t)sizeof(*buf));
+        if (n == 0) {
+            break;                          /* a file cut short by a power cut */
+        }
+        for (int i = 0; i < n; i++, place++) {
+            const readings_slot_t *s = &buf[i];
+            if (s->ts > since && s->ts < before && readings_store_slot_ok(s) &&
+                place_of(s->ts, year, month) == place && !fn(s, ctx)) {
+                err = ESP_FAIL;
+                break;
+            }
+        }
+    }
+    free(buf);
+    close(fd);
+    return err;
+}
+
+bool sd_card_has_month(int year, int month)
+{
+    sd_card_info_t info;
+    sd_card_info(&info);
+    char path[32];
+    snprintf(path, sizeof(path), ROOT_DIR "/%04d/%02d.BIN", year, month);
+    struct stat st;
+    return info.state == SD_CARD_OK && stat(path, &st) == 0;
+}
+
+esp_err_t sd_card_month(int year, int month, readings_fn fn, void *ctx)
+{
+    sd_card_info_t info;
+    sd_card_info(&info);
+    if (info.state != SD_CARD_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return read_month(year, month, 0, UINT32_MAX, fn, ctx);
+}
+
+esp_err_t sd_card_slots(uint32_t since, uint32_t before, readings_fn fn, void *ctx)
+{
+    sd_card_info_t info;
+    sd_card_info(&info);
+    if (info.state != SD_CARD_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (before <= since) {
+        return ESP_OK;
+    }
+    struct tm tm;
+    time_t t = since;
+    gmtime_r(&t, &tm);
+    int year = tm.tm_year + 1900, month = tm.tm_mon + 1;
+    t = before;
+    gmtime_r(&t, &tm);
+    const int last = (tm.tm_year + 1900) * 12 + tm.tm_mon;
+    while (year * 12 + month - 1 <= last) {
+        const esp_err_t err = read_month(year, month, since, before, fn, ctx);
+        if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
+            return err;
+        }
+        if (++month > 12) {
+            month = 1;
+            year++;
+        }
+    }
+    return ESP_OK;
+}
+
 /* ---- the interface ---- */
 
 void sd_card_log_early(void)

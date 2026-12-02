@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "readings_store.h"
 
 /* The event log on the card: one file per year (UTC), lines as in /assets
  * (unix time, kind, text, tab-separated). */
@@ -55,6 +56,17 @@ void sd_card_info(sd_card_info_t *out);
  * restarts until switched off. Switching it on starts afresh (the old files
  * go); switching it off keeps the files for reading. */
 esp_err_t sd_card_log_set(bool on);
+
+/* The card's copies of the readings, oldest first, to fn (any task; fn
+ * returning false stops it), each checked (CRC, its place in the file).
+ *  - sd_card_month(): one UTC month. ESP_ERR_INVALID_STATE: no card;
+ *    ESP_ERR_NOT_FOUND: nothing on the card for that month; ESP_FAIL: a read
+ *    failed or fn stopped.
+ *  - sd_card_slots(): those with since < ts < before, across months (none
+ *    there: skipped). */
+bool sd_card_has_month(int year, int month);
+esp_err_t sd_card_month(int year, int month, readings_fn fn, void *ctx);
+esp_err_t sd_card_slots(uint32_t since, uint32_t before, readings_fn fn, void *ctx);
 
 /* The serial log's files, oldest first: their numbers, at most max. */
 size_t sd_card_log_files(uint32_t *seq, size_t max);

@@ -25,13 +25,13 @@ sudo systemctl start ws-pull
 journalctl -u ws-pull -n 20
 ```
 
-The timer runs it 5 minutes after every boot and at every full hour (`systemctl list-timers ws-pull.timer`). Running `install.sh` again updates the script and keeps the settings, the password and the archive. `sudo sh uninstall.sh` removes it and keeps the archive; `--purge` removes that too.
+The timer runs it 5 minutes after every boot and at 10 past every hour, when the slots up to the full hour are complete (`systemctl list-timers ws-pull.timer`). Running `install.sh` again updates the script and keeps the settings, the password and the archive. `sudo sh uninstall.sh` removes it and keeps the archive; `--purge` removes that too.
 
 Give the display a fixed address (a DHCP reservation on the router). `http://esp32flight.local` also works where avahi runs.
 
 ## What each run does
 
-1. Asks the display for the 15-minute slots changed since the last run (`GET /api/readings/history?fmt=json&cursor=…`). The display's cursor makes sure nothing is missed: a slot that changes after it was read (an outdoor reading arriving late, a slot still filling) comes again. After a display restart it sends everything it has once more.
+1. Asks the display for the 15-minute slots changed since the last run (`GET /api/readings/history?fmt=json&cursor=…&since=…`). The display's cursor makes sure nothing is missed: a slot that changes after it was read (an outdoor reading arriving late, a slot still filling) comes again. After a display restart it sends everything it has once more. `since` is the archive's newest slot less 3 days: when the computer was off for longer than the display keeps (~23 days), the display adds the older slots from its SD card (a year back at most).
 2. Checks the answer (see "Security").
 3. Merges the slots into `/var/lib/ws-pull/archive/YYYY-MM.csv` (UTC months). A slot that comes again replaces its row.
 4. Keeps the display's new cursor, only after the files are safely written.

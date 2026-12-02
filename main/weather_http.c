@@ -17,7 +17,10 @@
  *   GET /api/readings/history?cursor=C&since=T&fmt=json|csv|influx&raw=1
  *                                      the slots changed since cursor C (none: all) with ts > T,
  *                                      oldest first; the next cursor in the X-Cursor header (and
- *                                      in the JSON)
+ *                                      in the JSON). A since older than the store's oldest slot
+ *                                      first brings the SD card's slots from there (a year at most)
+ *   GET /api/readings/month?m=YYYY-MM&raw=1
+ *                                      a UTC month from the SD card, CSV, as a download
  *   GET/POST /api/weather-station/settings
  *                                      the weather station settings, JSON; the keys are never
  *                                      sent back. A new pairing or link switch restarts the display.
@@ -99,6 +102,8 @@ static const char OUTDOOR_HTML[] =
 "<div id='st' class='st'>&hellip;</div>"
 "<div id='cards' class='cards'></div>"
 "<p id='frame'></p><p id='counts'></p><p id='sd'></p>"
+"<p class=dim>A month of readings from the SD card, as CSV: <input type=month id='mo'> "
+"<button type=button onclick='dlMonth()'>Download</button></p>"
 "<h3>Recent events</h3><table id='ev'></table>"
 "<h3>Outdoor unit firmware</h3>"
 "<p id='fw_st'>&hellip;</p>"
@@ -232,6 +237,8 @@ static const char OUTDOOR_HTML[] =
 "const a=await r.json();"
 "if(a.restart){$('s_msg').textContent='Saved. The display restarts; this page reloads in 20 s.';setTimeout(()=>location.reload(),20000);}"
 "else{$('s_msg').textContent='Saved.';load();}return false;}"
+"function dlMonth(){const m=$('mo').value;if(m)location.href='/api/readings/month?m='+m;}"
+"$('mo').value=new Date().toISOString().slice(0,7);"
 "tick();setInterval(tick,10000);load();"
 "</script></body></html>";
 
@@ -668,6 +675,9 @@ static esp_err_t readings_api_get(httpd_req_t *req)
 
 typedef enum { FMT_JSON, FMT_CSV, FMT_INFLUX } fmt_t;
 
+#define CLOCK_VALID_FROM 1767225600     /* 2026-01-01: earlier means the display has no time yet */
+#define CARD_BACK_S (366 * 86400)       /* the history reaches at most this far back into the SD card */
+
 #define OUT_SIZE 2048                   /* sent in chunks of up to this */
 #define OUT_PIECE 320                   /* no single piece is longer (a JSON slot: ~230) */
 
@@ -862,10 +872,62 @@ static esp_err_t history_get(httpd_req_t *req)
     } else if (fmt == FMT_CSV) {
         out_printf(o, "ts,time,sht_t,sht_rh,bme_t,bme_rh,bme_p,bat_mv,rssi,readings,late,low_battery,in_t,in_rh\n");
     }
+    /* older than the store reaches (the desktop was off for longer than its
+     * ~23 days): those from the SD card first, at most a year back */
+    const time_t now = time(NULL);
+    readings_store_info_t si;
+    readings_store_info(&si);
+    if (since != 0 && si.oldest != 0 && since < si.oldest && now >= CLOCK_VALID_FROM) {
+        const uint32_t year_ago = (uint32_t)now - CARD_BACK_S;
+        sd_card_slots(since > year_ago ? since : year_ago, si.oldest, put_slot, o);
+    }
     readings_store_changed(cursor, since, put_slot, o);
     if (fmt == FMT_JSON) {
         out_printf(o, "]}");
     }
+    out_flush(o);
+    const bool failed = o->failed;
+    free(o);
+    return failed ? ESP_FAIL : httpd_resp_send_chunk(req, NULL, 0);
+}
+
+/* One UTC month from the SD card as a CSV download, the history's columns:
+ * GET /api/readings/month?m=YYYY-MM (raw=1: without the calibration) */
+static esp_err_t month_get(httpd_req_t *req)
+{
+    if (!auth_ok(req)) {
+        return require_auth(req);
+    }
+    char query[40] = "", m[12] = "";
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    int year = 0, month = 0;
+    if (httpd_query_key_value(query, "m", m, sizeof(m)) != ESP_OK || sscanf(m, "%4d-%2d", &year, &month) != 2 ||
+        year < 2025 || year > 2100 || month < 1 || month > 12) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "m=YYYY-MM");
+    }
+    sd_card_info_t sd;
+    sd_card_info(&sd);
+    if (sd.state != SD_CARD_OK) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no SD card");
+    }
+    if (!sd_card_has_month(year, month)) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "nothing on the SD card for that month");
+    }
+    out_t *o = heap_caps_calloc(1, sizeof(*o), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (o == NULL) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+    o->req = req;
+    o->fmt = FMT_CSV;
+    o->raw = raw_in(query);
+    calibration_get(&o->cal);
+    char disp[64];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"weather-%04d-%02d.csv\"", year, month);
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    out_printf(o, "ts,time,sht_t,sht_rh,bme_t,bme_rh,bme_p,bat_mv,rssi,readings,late,low_battery,in_t,in_rh\n");
+    sd_card_month(year, month, put_slot, o);
     out_flush(o);
     const bool failed = o->failed;
     free(o);
@@ -1118,6 +1180,7 @@ void weather_http_register(httpd_handle_t server)
         { .uri = "/api/outdoor/events", .method = HTTP_GET, .handler = outdoor_events_get },
         { .uri = "/api/readings", .method = HTTP_GET, .handler = readings_api_get },
         { .uri = "/api/readings/history", .method = HTTP_GET, .handler = history_get },
+        { .uri = "/api/readings/month", .method = HTTP_GET, .handler = month_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_GET, .handler = ws_settings_api_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_POST, .handler = ws_settings_api_post },
         { .uri = "/api/sd/log", .method = HTTP_GET, .handler = sd_log_get },
