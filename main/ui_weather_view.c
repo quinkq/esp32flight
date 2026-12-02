@@ -6,14 +6,18 @@
  *  - Top: outdoor from the left, indoor from the right: the temperature in
  *    the screensaver's 100 px digits (outdoor with its 3-hour trend), beside
  *    it humidity (and outdoor pressure with its trend), under it the
- *    temperature's minimum and maximum over the chart's window (24 hours or
- *    7 days, from the stored slots). The outdoor unit's status beside its
+ *    minimum and maximum over the chart's window (24 hours, 7 or 30 days,
+ *    from the stored slots) of the quantity on the chart's left axis:
+ *    temperature whenever it's switched on (2026-12-02). The outdoor unit's status beside its
  *    caption. Temperatures in the colour scale of ui_weather_temp.c, the
  *    minimum and maximum each in its own. Outdoor values go grey when it
  *    counts as silent (or, after a display restart, when the newest reading
  *    is older than three expected gaps).
- *  - One chart: [1 day | 7 days] (the 96 stored 15-minute slots; 168 hourly
- *    means), toggles for outdoor and indoor (either or both) and for
+ *  - One chart: [1 day | 7 days | 30 days] (the 96 stored 15-minute slots;
+ *    168 hourly means; 180 four-hour means, added 2026-12-02: the store
+ *    holds ~23 days, so 30 come from the SD card, read in a task of its own
+ *    and kept for 15 minutes, the store's days meanwhile and without a
+ *    card), toggles for outdoor and indoor (either or both) and for
  *    temperature, humidity and pressure (any combination, at least one).
  *    The first quantity switched on (in that order) gets the left axis, the
  *    second the right; with all three, pressure is drawn on the right axis's
@@ -38,8 +42,13 @@
 #include "esp_timer.h"
 #include "fonts.h"
 #include "indoor.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
+#include "lvgl_port.h"
 #include "outdoor_link.h"
 #include "readings_store.h"
+#include "sd_card.h"
 #include "settings.h"
 #include "theme.h"
 #include "ui_scale.h"
@@ -56,7 +65,11 @@
 #define CLOCK_VALID_FROM 1767225600      /* 2026-01-01: earlier means no time yet */
 #define DAY_POINTS     96                /* 15-minute slots */
 #define WEEK_POINTS    168               /* hourly means */
-#define MAX_POINTS     WEEK_POINTS
+#define MONTH_POINTS   180               /* 4-hour means over 30 days */
+#define MONTH_STEP     (4 * 3600)
+#define MAX_POINTS     MONTH_POINTS
+#define CARD_REFRESH_US (15LL * 60 * 1000000)   /* 30 days from the SD card: read again after this */
+#define CARD_STACK     5120              /* the card reader's task, PSRAM */
 #define TREND_S        (3 * 3600)
 #define TREND_SLOTS    20                /* 4 h of slots and some */
 #define TREND_T        5                 /* 0.5 °C in 3 h: an arrow */
@@ -76,7 +89,7 @@ enum { OUT, IN, N_WHERE };
 static const uint32_t k_colour[N_Q] = { 0xe8743b, 0x2f9be0, 0x4caf50 };
 
 typedef struct {
-    const char *outdoor, *indoor, *min, *max, *quantity[N_Q], *day, *week, *where[N_WHERE];
+    const char *outdoor, *indoor, *min, *max, *quantity[N_Q], *day, *week, *month, *where[N_WHERE];
     const char *no_data, *no_data_since, *off, *no_time;
     const char *link_off, *not_heard, *heard, *silent, *battery, *low;   /* the outdoor unit, short: beside its caption */
     const char *dur_s, *dur_min, *dur_h;
@@ -86,7 +99,7 @@ typedef struct {
 static const strings_t k_en = {
     .outdoor = "Outdoor", .indoor = "Indoor", .min = "min", .max = "max",
     .quantity = { "Temperature", "Humidity", "Pressure" },
-    .day = "1 day", .week = "7 days", .where = { "Outdoor", "Indoor" },
+    .day = "1 day", .week = "7 days", .month = "30 days", .where = { "Outdoor", "Indoor" },
     .no_data = "no data", .no_data_since = "no data since %s", .off = "off",
     .no_time = "Waiting for the time...",
     .link_off = LV_SYMBOL_WIFI "  link off",
@@ -101,7 +114,7 @@ static const strings_t k_en = {
 static const strings_t k_pl = {
     .outdoor = "Na zewnątrz", .indoor = "W domu", .min = "min", .max = "maks",
     .quantity = { "Temperatura", "Wilgotność", "Ciśnienie" },
-    .day = "1 dzień", .week = "7 dni", .where = { "Na zewnątrz", "W domu" },
+    .day = "1 dzień", .week = "7 dni", .month = "30 dni", .where = { "Na zewnątrz", "W domu" },
     .no_data = "brak danych", .no_data_since = "brak danych od %s", .off = "wyłączony",
     .no_time = "Czekam na czas...",
     .link_off = LV_SYMBOL_WIFI "  połączenie wyłączone",
@@ -132,6 +145,24 @@ typedef struct {
     uint16_t n[N_WHERE][N_Q][MAX_POINTS];
 } acc_t;
 
+/* each quantity's lowest and highest value over the chart's window, per
+ * place, from the stored slots (not the means, which would flatten them) */
+typedef struct {
+    bool have[N_WHERE][N_Q];
+    int32_t min[N_WHERE][N_Q], max[N_WHERE][N_Q];
+} mm_t;
+
+/* 30 days come from the SD card (the store holds ~23), read by a task of its
+ * own: the LVGL task never waits for the card. Shared under the LVGL lock;
+ * acc is the reader's own while busy. */
+static struct {
+    acc_t *acc;                            /* PSRAM */
+    mm_t mm;
+    uint32_t base;                         /* the window it was read for; 0: none */
+    int64_t read_us;
+    bool busy;
+} s_card;
+
 static struct {
     lv_obj_t *panel;
     bool shown;
@@ -139,19 +170,16 @@ static struct {
     /* the top: captions, the large temperatures (ui_weather_temp.c), the
        details beside them, the minimum and maximum under them */
     lv_obj_t *out_cap, *out_big, *out_det[2], *out_mm, *in_cap, *in_big, *in_det, *in_mm, *status;
-    /* the temperature's minimum and maximum over the chart's window, from the
-       stored slots (not the hourly means, which would flatten them) */
-    bool mm_have[N_WHERE];
-    int32_t mm_min[N_WHERE], mm_max[N_WHERE];
+    mm_t mm;                               /* over the chart's window */
     /* the chart */
-    lv_obj_t *range_btn[2], *where_btn[N_WHERE], *q_btn[N_Q];
+    lv_obj_t *range_btn[3], *where_btn[N_WHERE], *q_btn[N_Q];
     lv_obj_t *chart;
     lv_chart_series_t *ser[N_WHERE][N_Q];  /* [IN][Q_P] stays NULL */
     lv_obj_t *xlab[MAX_XLABELS], *sep[MAX_SEPS], *p_lab[2];
     lv_coord_t cx, cy, cw, ch;             /* the chart's place in the panel */
     acc_t *acc;
     /* what's drawn */
-    bool week;
+    int range;                             /* 0: 1 day, 1: 7 days, 2: 30 days */
     uint8_t on;                            /* bit per quantity */
     uint8_t where_on;                      /* bit per OUT, IN */
     int8_t axis_q[2];                      /* the quantity on the left and right axis; -1: none */
@@ -281,19 +309,39 @@ static const char *arrow(int t)
     return t > 0 ? " " LV_SYMBOL_UP : t < 0 ? " " LV_SYMBOL_DOWN : "";
 }
 
+/* a min/max value with its unit */
+static void mm_value(char *buf, size_t n, int q, int32_t v)
+{
+    char t[16];
+    if (q == Q_H) {
+        snprintf(buf, n, "%ld %%", (long)((v + 5) / 10));
+    } else {
+        tenths(t, sizeof(t), v);
+        snprintf(buf, n, q == Q_T ? "%s\xC2\xB0" : "%s hPa", t);
+    }
+}
+
+/* temperatures in the colour scale's colour, humidity and pressure in their chart colour */
+static unsigned long mm_colour(int q, int32_t v)
+{
+    return (unsigned long)(lv_color_to32(q == Q_T ? ui_temp_colour(v) : lv_color_hex(k_colour[q])) & 0xffffff);
+}
+
 /* "min -5.1°  ·  max -1.2°" over the chart's window (its range buttons say
- * which), each value in its own colour (label recolouring: "#rrggbb
- * text#"); empty without data in the window */
+ * which), for the quantity on the chart's left axis: temperature whenever
+ * it's switched on, else humidity, else pressure (the user, 2026-12-02).
+ * Each value in its colour (label recolouring: "#rrggbb text#"). Empty
+ * without data in the window, and indoors for pressure (there's none). */
 static void minmax_line(lv_obj_t *l, int where)
 {
     const strings_t *str = S();
-    char a[16], b[16], line[128] = "";
-    if (s_v.mm_have[where]) {
-        tenths(a, sizeof(a), s_v.mm_min[where]);
-        tenths(b, sizeof(b), s_v.mm_max[where]);
-        snprintf(line, sizeof(line), "%s #%06lx %s\xC2\xB0#  \xC2\xB7  %s #%06lx %s\xC2\xB0#", str->min,
-                 (unsigned long)(lv_color_to32(ui_temp_colour(s_v.mm_min[where])) & 0xffffff), a, str->max,
-                 (unsigned long)(lv_color_to32(ui_temp_colour(s_v.mm_max[where])) & 0xffffff), b);
+    const int q = s_v.axis_q[0] >= 0 ? s_v.axis_q[0] : Q_T;
+    char a[24], b[24], line[128] = "";
+    if (s_v.mm.have[where][q]) {
+        mm_value(a, sizeof(a), q, s_v.mm.min[where][q]);
+        mm_value(b, sizeof(b), q, s_v.mm.max[where][q]);
+        snprintf(line, sizeof(line), "%s #%06lx %s#  \xC2\xB7  %s #%06lx %s#", str->min,
+                 mm_colour(q, s_v.mm.min[where][q]), a, str->max, mm_colour(q, s_v.mm.max[where][q]), b);
     }
     lv_obj_set_style_text_color(l, COL_DIM, 0);
     lv_label_set_text(l, line);
@@ -410,25 +458,25 @@ typedef struct {
     uint32_t base, step;
     int points;
     acc_t *acc;
+    mm_t *mm;
 } gather_t;
 
-static void add(acc_t *acc, int where, int q, int i, int32_t v)
+/* a value into its point's mean and the window's lowest and highest */
+static void add(gather_t *g, int where, int q, int i, int32_t v)
 {
-    acc->sum[where][q][i] += v;
-    acc->n[where][q][i]++;
+    g->acc->sum[where][q][i] += v;
+    g->acc->n[where][q][i]++;
+    mm_t *m = g->mm;
+    if (!m->have[where][q] || v < m->min[where][q]) {
+        m->min[where][q] = v;
+    }
+    if (!m->have[where][q] || v > m->max[where][q]) {
+        m->max[where][q] = v;
+    }
+    m->have[where][q] = true;
 }
 
-static void minmax(int where, int32_t t)
-{
-    if (!s_v.mm_have[where] || t < s_v.mm_min[where]) {
-        s_v.mm_min[where] = t;
-    }
-    if (!s_v.mm_have[where] || t > s_v.mm_max[where]) {
-        s_v.mm_max[where] = t;
-    }
-    s_v.mm_have[where] = true;
-}
-
+/* a readings_fn: from the store (the LVGL task) or the SD card (its reader) */
 static bool gather_cb(const readings_slot_t *stored, void *ctx)
 {
     gather_t *g = ctx;
@@ -443,20 +491,85 @@ static bool gather_cb(const readings_slot_t *stored, void *ctx)
     calibration_apply(&g->cal, &s);
     int32_t t;
     if (out_temp(&s, &t)) {
-        add(g->acc, OUT, Q_T, i, t);
-        minmax(OUT, t);
+        add(g, OUT, Q_T, i, t);
     }
     if (s.flags & READINGS_SHT_OK) {
-        add(g->acc, OUT, Q_H, i, s.sht_rh / 10);
+        add(g, OUT, Q_H, i, s.sht_rh / 10);
     }
     if (s.flags & READINGS_BME_OK) {
-        add(g->acc, OUT, Q_P, i, s.bme_p);
+        add(g, OUT, Q_P, i, s.bme_p);
     }
     if (s.flags & READINGS_INDOOR_OK) {
-        add(g->acc, IN, Q_T, i, s.in_t / 10);
-        add(g->acc, IN, Q_H, i, s.in_rh / 10);
-        minmax(IN, s.in_t / 10);
+        add(g, IN, Q_T, i, s.in_t / 10);
+        add(g, IN, Q_H, i, s.in_rh / 10);
     }
+    return true;
+}
+
+static void render(void);
+
+/* 30 days from the SD card, in its own task (stack in PSRAM), into buffers
+ * of its own; the result goes to s_card under the LVGL lock, and the view
+ * redraws if it still shows 30 days */
+static void card_task(void *arg)
+{
+    const uint32_t base = (uint32_t)(uintptr_t)arg;
+    acc_t *acc = heap_caps_calloc(1, sizeof(acc_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    mm_t *mm = heap_caps_calloc(1, sizeof(mm_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    esp_err_t err = ESP_ERR_NO_MEM;
+    if (acc != NULL && mm != NULL) {
+        gather_t g = { .base = base, .step = MONTH_STEP, .points = MONTH_POINTS, .acc = acc, .mm = mm };
+        calibration_get(&g.cal);
+        err = sd_card_slots(base - 1, base + MONTH_POINTS * MONTH_STEP, gather_cb, &g);
+    }
+    if (lvgl_port_lock(-1)) {
+        s_card.busy = false;
+        if (err == ESP_OK) {
+            memcpy(s_card.acc, acc, sizeof(acc_t));
+            s_card.mm = *mm;
+            s_card.base = base;
+            s_card.read_us = esp_timer_get_time();
+            if (s_v.shown && s_v.range == 2) {
+                render();
+            }
+        }
+        lvgl_port_unlock();
+    }
+    free(acc);
+    free(mm);
+    vTaskDeleteWithCaps(NULL);
+}
+
+/* 30 days: the card's copy for this window when there is one (read again in
+ * the background once it's 15 minutes old), else the store's ~23 days while
+ * the card is read. Under the LVGL lock. True when s_v.acc and s_v.mm now
+ * hold the card's 30 days. */
+static bool month_from_card(uint32_t base)
+{
+    sd_card_info_t sd;
+    sd_card_info(&sd);
+    if (sd.state != SD_CARD_OK) {
+        return false;
+    }
+    if (s_card.acc == NULL) {
+        s_card.acc = heap_caps_malloc(sizeof(acc_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_card.acc == NULL) {
+            return false;
+        }
+    }
+    const bool fresh = s_card.base == base && esp_timer_get_time() - s_card.read_us < CARD_REFRESH_US;
+    if (!fresh && !s_card.busy) {
+        s_card.busy = true;
+        if (xTaskCreateWithCaps(card_task, "wx_card", CARD_STACK, (void *)(uintptr_t)base, 2, NULL,
+                                MALLOC_CAP_SPIRAM) != pdPASS) {
+            s_card.busy = false;
+        }
+    }
+    if (s_card.base != base) {
+        return false;
+    }
+    memcpy(s_v.acc, s_card.acc, sizeof(acc_t));
+    s_v.mm = s_card.mm;
     return true;
 }
 
@@ -539,7 +652,9 @@ static void draw_cb(lv_event_t *e)
     dsc->label_dsc->color = q_colour(q, OUT);
 }
 
-/* the x axis: hours (1 day) or days (7 days), and separators at midnight */
+/* the x axis: hours (1 day) or weekdays (7 days) with separators at
+ * midnight; dates every 5 days (30 days) with separators at the start of
+ * each week */
 static void render_x(uint32_t first, uint32_t last)
 {
     int nl = 0, ns = 0;
@@ -550,15 +665,18 @@ static void render_x(uint32_t first, uint32_t last)
         const time_t tt = t;
         localtime_r(&tt, &tm);
         const lv_coord_t x = s_v.cx + (lv_coord_t)((int64_t)(t - first) * (s_v.cw - 1) / span);
-        if (tm.tm_hour == 0 && ns < MAX_SEPS && t > first) {
+        const bool sep = tm.tm_hour == 0 && (s_v.range < 2 || tm.tm_wday == 1);
+        if (sep && ns < MAX_SEPS && t > first) {
             lv_obj_set_pos(s_v.sep[ns], x, s_v.cy);
             lv_obj_clear_flag(s_v.sep[ns++], LV_OBJ_FLAG_HIDDEN);
         }
         char text[16] = "";
-        if (!s_v.week && tm.tm_hour % 3 == 0) {
+        if (s_v.range == 0 && tm.tm_hour % 3 == 0) {
             snprintf(text, sizeof(text), "%02d", tm.tm_hour);
-        } else if (s_v.week && tm.tm_hour == 12) {
+        } else if (s_v.range == 1 && tm.tm_hour == 12) {
             snprintf(text, sizeof(text), "%s", S()->weekday[tm.tm_wday]);
+        } else if (s_v.range == 2 && tm.tm_hour == 12 && tm.tm_mday % 5 == 0) {
+            snprintf(text, sizeof(text), "%d.%d", tm.tm_mday, tm.tm_mon + 1);
         }
         if (text[0] != '\0' && nl < MAX_XLABELS) {
             lv_obj_t *l = s_v.xlab[nl++];
@@ -577,14 +695,20 @@ static void render_x(uint32_t first, uint32_t last)
 
 static void render_chart(time_t now, const calibration_t *cal)
 {
-    const int points = s_v.week ? WEEK_POINTS : DAY_POINTS;
-    const uint32_t step = s_v.week ? 3600 : READINGS_SLOT_S;
+    static const int k_points[3] = { DAY_POINTS, WEEK_POINTS, MONTH_POINTS };
+    static const uint32_t k_step[3] = { READINGS_SLOT_S, 3600, MONTH_STEP };
+    const int points = k_points[s_v.range];
+    const uint32_t step = k_step[s_v.range];
     const uint32_t base = (uint32_t)now / step * step - (uint32_t)(points - 1) * step;
 
-    memset(s_v.acc, 0, sizeof(*s_v.acc));
-    memset(s_v.mm_have, 0, sizeof(s_v.mm_have));
-    gather_t g ={ .cal = *cal, .base = base, .step = step, .points = points, .acc = s_v.acc };
-    readings_store_changed(NULL, base - 1, gather_cb, &g);
+    /* 30 days: from the SD card when it has them; otherwise, and for the
+       shorter windows, from the store */
+    if (s_v.range != 2 || !month_from_card(base)) {
+        memset(s_v.acc, 0, sizeof(*s_v.acc));
+        memset(&s_v.mm, 0, sizeof(s_v.mm));
+        gather_t g = { .cal = *cal, .base = base, .step = step, .points = points, .acc = s_v.acc, .mm = &s_v.mm };
+        readings_store_changed(NULL, base - 1, gather_cb, &g);
+    }
 
     /* who gets which axis: the first on the left, the second on the right,
        a third (pressure) on the right axis's scale */
@@ -706,8 +830,8 @@ static void style_button(lv_obj_t *b, lv_color_t bg, lv_color_t fg)
 
 static void style_buttons(void)
 {
-    for (int k = 0; k < 2; k++) {
-        const bool sel = (k == 1) == s_v.week;
+    for (int k = 0; k < 3; k++) {
+        const bool sel = k == s_v.range;
         style_button(s_v.range_btn[k], sel ? COL_ACCENT : COL_ROW, sel ? COL_PANEL : COL_TEXT);
     }
     for (int w = 0; w < N_WHERE; w++) {
@@ -738,7 +862,7 @@ static void render(void)
 
 static void range_cb(lv_event_t *e)
 {
-    s_v.week = (intptr_t)lv_event_get_user_data(e) == 1;
+    s_v.range = (int)(intptr_t)lv_event_get_user_data(e);
     style_buttons();
     render();
 }
@@ -867,6 +991,8 @@ void ui_weather_view_build(lv_obj_t *scr, lv_coord_t x, lv_coord_t y, lv_coord_t
     s_v.in_big = ui_temp_big_create(p, &font_ws_digits_100);
     lv_obj_set_pos(s_v.in_big, in_x, UISY(43));
     s_v.in_det = label(p, &font_ws_26, COL_TEXT);
+    lv_obj_set_width(s_v.in_det, in_card_x + in_card_w - inset - in_det_x);   /* "brak danych" wraps: too wide */
+    lv_label_set_long_mode(s_v.in_det, LV_LABEL_LONG_WRAP);
     lv_obj_set_pos(s_v.in_det, in_det_x, UISY(44));
     s_v.in_mm = label(p, &font_ws_26, COL_DIM);
     lv_label_set_recolor(s_v.in_mm, true);
@@ -882,6 +1008,7 @@ void ui_weather_view_build(lv_obj_t *scr, lv_coord_t x, lv_coord_t y, lv_coord_t
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     s_v.range_btn[0] = button(row, str->day, range_cb, 0, 0, NULL);
     s_v.range_btn[1] = button(row, str->week, range_cb, 1, 0, NULL);
+    s_v.range_btn[2] = button(row, str->month, range_cb, 2, 0, NULL);
     for (int k = 0; k < 2; k++) {          /* the groups apart: range | where | what */
         lv_obj_t *gap = lv_obj_create(row);
         lv_obj_remove_style_all(gap);
