@@ -640,9 +640,21 @@ static bool blit_tile(esp_http_client_handle_t client, tile_sink_t *sink,
                  * dark basemap is now our own pixel transform. */
                 int lum = (r * 77 + g * 150 + b * 29) >> 8;
                 int v = 16 + (((255 - lum) * 112) >> 8);
-                r = v - (v >> 4);
-                g = v;
-                b = v + (v >> 3) > 255 ? 255 : v + (v >> 3);
+                if (b > r + 32 && g > r + 16) {
+                    /* water: OSM paints seas, lakes and rivers one light
+                     * blue (#aad3df), which the inversion left barely a
+                     * shade above land. A dark navy of about the same
+                     * brightness keeps them apart (and the retro scope's
+                     * phosphor underlay, which reads brightness, as is);
+                     * water labels come out a brighter blue on it. */
+                    r = (v * 2) / 5;
+                    g = (v * 6) / 5;
+                    b = (v * 12) / 5 > 255 ? 255 : (v * 12) / 5;
+                } else {
+                    r = v - (v >> 4);
+                    g = v;
+                    b = v + (v >> 3) > 255 ? 255 : v + (v >> 3);
+                }
             }
             dst[(size_t)dy * dst_w + (ox + x)] =
                 ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
