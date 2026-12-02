@@ -75,6 +75,7 @@ idf_component_register(
         "altitude.c"
         "calibration.c"
         "ota_guard.c"
+        "screen_remote.c"
         "font_pl_8.c"
         "font_pl_10.c"
         "font_pl_12.c"

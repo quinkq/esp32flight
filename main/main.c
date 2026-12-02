@@ -26,6 +26,7 @@
 #include "altitude.h"       /* weather-station fork: for pressure at sea level */
 #include "ota_guard.h"      /* weather-station fork: signed updates, rollback */
 #include "sd_card.h"        /* weather-station fork: a lasting copy of the readings */
+#include "screen_remote.h"  /* weather-station fork: taps from the web page */
 
 static const char *TAG = "canflight";
 
@@ -81,6 +82,7 @@ void app_main(void)
 
     if (lvgl_port_lock(-1)) {
         ui_init();
+        screen_remote_init();   /* weather-station fork */
         if (settings_get()->wifi_ssid[0] == '\0') {
             ui_settings_open();   /* first boot: land straight in setup */
         }

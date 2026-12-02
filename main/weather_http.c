@@ -9,6 +9,8 @@
  *   GET /api/outdoor                   the outdoor unit as the display sees it, and the SD card, JSON
  *   GET /api/outdoor/events?since=T    the event log after unix time T, tab-separated (/assets,
  *                                      then the SD card's files)
+ *   GET /screen                        the display's screen, live: a click taps the display there
+ *   POST /api/screen/tap?x=X&y=Y       a tap on the display, in screen pixels (screen_remote.c)
  *   GET /api/sd/log?all=1              the serial log from the SD card: the last ~64 KB, or with
  *                                      all=1 all of it (~24 h) as a download
  *   POST /api/sd/log?on=1|0            its switch, saved: on across restarts until switched off
@@ -55,6 +57,7 @@
 #include "indoor.h"
 #include "outdoor_link.h"
 #include "readings_store.h"
+#include "screen_remote.h"
 #include "sd_card.h"
 #include "sdkconfig.h"
 #include "settings.h"
@@ -96,8 +99,8 @@ static const char OUTDOOR_HTML[] =
 "button{background:#5dd39e;color:#0c1510;border:0;border-radius:8px;padding:8px 18px;font-size:15px;cursor:pointer}"
 "</style></head><body>"
 "<h1>Weather station</h1>"
-"<div class='dim'><a href='/'>&larr; panel</a> &middot; <a href='/api/outdoor/events'>full event log</a>"
-" &middot; <a href='#set'>settings</a></div>"
+"<div class='dim'><a href='/'>&larr; panel</a> &middot; <a href='/screen'>the display's screen</a>"
+" &middot; <a href='/api/outdoor/events'>full event log</a> &middot; <a href='#set'>settings</a></div>"
 "<h3>Outdoor unit</h3>"
 "<div id='st' class='st'>&hellip;</div>"
 "<div id='cards' class='cards'></div>"
@@ -241,6 +244,66 @@ static const char OUTDOOR_HTML[] =
 "$('mo').value=new Date().toISOString().slice(0,7);"
 "tick();setInterval(tick,10000);load();"
 "</script></body></html>";
+
+static const char SCREEN_HTML[] =
+"<!doctype html><html><head><meta charset='utf-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>Display screen</title>"
+"<style>"
+"body{background:#0c1510;color:#e7f2ea;font-family:system-ui,sans-serif;margin:0 auto;padding:14px;max-width:1100px}"
+"a{color:#5dd39e}.dim{color:#86a695;font-size:14px}"
+"button{background:#5dd39e;color:#0c1510;border:0;border-radius:8px;padding:6px 16px;font-size:15px;cursor:pointer}"
+"img{display:block;width:100%;height:auto;margin:10px 0;border-radius:6px;cursor:crosshair;background:#14231b;min-height:120px}"
+"</style></head><body>"
+"<div class='dim'><a href='/outdoor'>&larr; weather station</a> &middot; <a href='/'>panel</a></div>"
+"<p><button type=button onclick='refresh()'>Refresh</button> <span id='msg' class='dim'></span></p>"
+"<img id='s' alt='the display'>"
+"<div class='dim'>Click the picture to tap the display at that spot, as a finger would (it also wakes the "
+"screen). The picture refreshes after each tap.</div>"
+"<script>"
+"const $=id=>document.getElementById(id),img=$('s');"
+"function refresh(){$('msg').textContent='loading...';img.src='/screen.bmp?t='+Date.now();}"
+"img.onload=()=>{$('msg').textContent='';};"
+"img.onerror=()=>{$('msg').textContent='no screenshot: display not reachable?';};"
+"img.onclick=async e=>{if(!img.naturalWidth)return;const b=img.getBoundingClientRect();"
+"const x=Math.floor((e.clientX-b.left)*img.naturalWidth/b.width),y=Math.floor((e.clientY-b.top)*img.naturalHeight/b.height);"
+"$('msg').textContent='tap at '+x+', '+y+'...';"
+"try{const r=await fetch('/api/screen/tap?x='+x+'&y='+y,{method:'POST'});"
+"if(!r.ok){$('msg').textContent='tap refused: '+r.status;return;}}"
+"catch(err){$('msg').textContent='display not reachable';return;}"
+"setTimeout(refresh,600);};"
+"refresh();"
+"</script></body></html>";
+
+static esp_err_t screen_page_get(httpd_req_t *req)
+{
+    if (!auth_ok(req)) {
+        return require_auth(req);
+    }
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, SCREEN_HTML, sizeof(SCREEN_HTML) - 1);
+}
+
+/* POST /api/screen/tap?x=X&y=Y: a tap on the display, in screen pixels */
+static esp_err_t screen_tap_post(httpd_req_t *req)
+{
+    if (!auth_ok(req)) {
+        return require_auth(req);
+    }
+    char query[32] = "", v[8];
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    int x = -1, y = -1;
+    if (httpd_query_key_value(query, "x", v, sizeof(v)) == ESP_OK) {
+        x = atoi(v);
+    }
+    if (httpd_query_key_value(query, "y", v, sizeof(v)) == ESP_OK) {
+        y = atoi(v);
+    }
+    if (!screen_remote_tap(x, y)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "x and y on the screen");
+    }
+    return httpd_resp_sendstr(req, "ok");
+}
 
 static esp_err_t outdoor_page_get(httpd_req_t *req)
 {
@@ -1183,6 +1246,8 @@ void weather_http_register(httpd_handle_t server)
         { .uri = "/api/readings/month", .method = HTTP_GET, .handler = month_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_GET, .handler = ws_settings_api_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_POST, .handler = ws_settings_api_post },
+        { .uri = "/screen", .method = HTTP_GET, .handler = screen_page_get },
+        { .uri = "/api/screen/tap", .method = HTTP_POST, .handler = screen_tap_post },
         { .uri = "/api/sd/log", .method = HTTP_GET, .handler = sd_log_get },
         { .uri = "/api/sd/log", .method = HTTP_POST, .handler = sd_log_post },
         { .uri = "/api/outdoor/firmware", .method = HTTP_POST, .handler = firmware_post },
