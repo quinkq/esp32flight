@@ -1490,7 +1490,7 @@ void web_server_start(void)
 #ifndef APKFLIGHT
     config.core_id = 0;   /* keep TLS/JSON chatter off the LVGL core */
 #endif
-    config.max_uri_handlers = 32;   /* weather-station fork: was 24 (upstream's 17 + our 7, with room) */
+    config.max_uri_handlers = 40;   /* weather-station fork: was 24 (upstream's 17 + our 15, with room) */
     /* httpd took 7 of only 10 lwIP sockets: one open panel tab
      * (keep-alive + 5 s polling) left nothing for the device's own TLS
      * fetches, and tiles, routes and weather failed together (#35). lwIP
