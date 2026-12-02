@@ -4,6 +4,9 @@
 Run every hour by ws-pull.timer (see README.md). Each run:
   1. asks the display for the 15-minute slots changed since the last run:
      GET /api/readings/history?fmt=json&cursor=<the cursor kept from the last run>
+         &since=<the archive's newest slot, less 3 days>
+     (since: when the desktop was off for longer than the display's ~23 days,
+     the display adds the older slots from its SD card),
   2. checks every field of the answer,
   3. merges the slots into one CSV file per month (UTC) in <state_dir>/archive/,
      one row per slot: a slot that comes again (a late outdoor reading, or a
@@ -24,6 +27,7 @@ Standard library only; Python 3.10 or newer.
 
 import argparse
 import base64
+import calendar
 import configparser
 import csv
 import datetime
@@ -59,6 +63,7 @@ MAX_FIELDS = 64                                     # per slot
 TS_MIN = 1735689600                                 # 2025-01-01: older is a clock that wasn't set
 TS_AHEAD = 2 * 86400                                # further ahead than this: a wrong clock too
 VALUE_MAX = 1e15
+LATE_S = 3 * 86400                                  # readings reach the display up to 2 days late
 
 
 class Refused(Exception):
@@ -207,11 +212,13 @@ def _reason(e):
     return str(getattr(e, "reason", None) or e)[:200]
 
 
-def fetch(cfg, cursor, password):
+def fetch(cfg, cursor, password, since=None):
     """-> (X-Cursor header, body bytes)"""
     query = {"fmt": "json"}
     if cursor:
         query["cursor"] = cursor
+    if since:
+        query["since"] = str(since)
     req = urllib.request.Request(f"{cfg.url}/api/readings/history?{urllib.parse.urlencode(query)}",
                                  headers={"Accept": "application/json", "User-Agent": f"ws-pull/{VERSION}"})
     if password:
@@ -253,10 +260,10 @@ def fetch(cfg, cursor, password):
         return resp.headers.get("X-Cursor", ""), b"".join(chunks)
 
 
-def fetch_retrying(cfg, cursor, password):
+def fetch_retrying(cfg, cursor, password, since):
     for attempt in range(1, cfg.attempts + 1):
         try:
-            return fetch(cfg, cursor, password)
+            return fetch(cfg, cursor, password, since)
         except Unreachable as e:
             if attempt == cfg.attempts:
                 raise
@@ -402,6 +409,18 @@ def merge(archive_dir, rows):
     return sorted(months), counts, damaged
 
 
+def archive_newest(archive_dir):
+    """The newest slot in the archive (Unix seconds), from status.json; None if unknown."""
+    try:
+        with open(os.path.join(archive_dir, "status.json"), encoding="utf-8") as f:
+            newest = json.load(f).get("newest_slot")
+        if isinstance(newest, str):
+            return calendar.timegm(time.strptime(newest, "%Y-%m-%dT%H:%M:%SZ"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def write_status(archive_dir, ok, message, newest):
     """status.json: for a look by hand and the homelab's check."""
     path = os.path.join(archive_dir, "status.json")
@@ -433,8 +452,14 @@ def write_status(archive_dir, ok, message, newest):
 def run(cfg, password, archive):
     cursor_path = os.path.join(cfg.state_dir, "cursor")
     cursor = read_cursor(cursor_path)
+    # how far back the archive is complete: the display then sends older slots
+    # from its SD card when the desktop was off for longer than its ~23 days
+    newest = archive_newest(archive)
+    if newest is not None and not TS_MIN <= newest <= time.time() + TS_AHEAD:
+        newest = None                                # not believable: ask without it
+    since = newest - LATE_S if newest else None
     try:
-        header_cursor, body = fetch_retrying(cfg, cursor, password)
+        header_cursor, body = fetch_retrying(cfg, cursor, password, since)
         new_cursor, rows, skipped, ignored = parse(body, header_cursor, int(time.time()))
         months, counts, damaged = merge(archive, rows)
         sync_dir(archive)

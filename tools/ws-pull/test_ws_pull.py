@@ -168,6 +168,22 @@ class PullTest(unittest.TestCase):
         self.assertEqual([r["sht_t"] for r in rows], ["6.0", "5.23"])
         self.assertEqual(self.cursor(), "0badcafe-12")
 
+    def test_since_from_the_archive(self):
+        answer([slot(NOV_FIRST), slot(NOV_LATER)])
+        self.pull()
+        self.assertNotIn("since=", Fake.requests[0][0])
+        answer([], cursor="0badcafe-11")
+        self.pull()
+        self.assertIn(f"since={NOV_LATER - ws_pull.LATE_S}", Fake.requests[1][0])
+
+    def test_unbelievable_newest_ignored(self):
+        os.makedirs(self.archive)
+        with open(os.path.join(self.archive, "status.json"), "w", encoding="utf-8") as f:
+            json.dump({"newest_slot": "2099-01-01T00:00:00Z"}, f)
+        answer([])
+        self.assertEqual(self.pull()[0], 0)
+        self.assertNotIn("since=", Fake.requests[0][0])
+
     def test_same_values_counted_as_same(self):
         answer([slot(NOV_FIRST)])
         self.pull()

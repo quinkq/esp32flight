@@ -1,8 +1,10 @@
 /*
  * What the display knows about the outdoor unit: the latest frame, counters
  * since the display started, the late/silent status, and an event log in
- * /assets/outdoor.tsv ("Outdoor unit diagnostics" in DISPLAY.md, in the
- * planning notes).
+ * /assets/outdoor.tsv, or on the SD card when there's one ("Outdoor unit
+ * diagnostics" in DISPLAY.md, in the planning notes). With the SD card's task
+ * running, that task does the file work (outdoor_link_io()), so the link
+ * task never waits for a file system.
  *
  *  - The link task does all the writing: frames, rejections and the
  *    housekeeping tick; other tasks only add events (outdoor_link_event(),
@@ -83,8 +85,9 @@ static uint16_t s_last_seq;             /* and its seq */
 static bool s_rejecting;                /* inside a burst of rejected frames */
 static bool s_sht_ok = true, s_bme_ok = true;
 static uint8_t s_sht_run, s_bme_run;
-static bool s_file_warned;
+static bool s_file_warned;              /* these two: whichever task does the file work */
 static bool s_space_low;
+static volatile bool s_io_elsewhere;    /* the SD card's task does it (outdoor_link_io_elsewhere()) */
 static readings_store_state_t s_store_state;
 static bool s_store_failing;
 
@@ -168,22 +171,23 @@ static void event(const char *kind, const char *fmt, ...)
     xSemaphoreGive(s_mux);
 }
 
-/* Pending events into the file, once the display has time to date them. */
-static void flush_events(void)
+/* Pending events into the file, once the display has time to date them.
+ * Only the /assets file is kept small (renamed to .old past LOG_MAX_BYTES). */
+static void flush_events(const char *path)
 {
     time_t now;
     if (s_ev == NULL || s_ev_unwritten == 0 || !have_time(&now)) {
         return;
     }
     struct stat st;
-    if (stat(OUTDOOR_LOG_PATH, &st) == 0 && st.st_size > LOG_MAX_BYTES) {
+    if (strcmp(path, OUTDOOR_LOG_PATH) == 0 && stat(OUTDOOR_LOG_PATH, &st) == 0 && st.st_size > LOG_MAX_BYTES) {
         unlink(OUTDOOR_LOG_OLD_PATH);
         rename(OUTDOOR_LOG_PATH, OUTDOOR_LOG_OLD_PATH);
     }
-    FILE *f = fopen(OUTDOOR_LOG_PATH, "a");
+    FILE *f = fopen(path, "a");
     if (f == NULL) {
         if (!s_file_warned) {
-            ESP_LOGW(TAG, "can't open %s; events stay in RAM", OUTDOOR_LOG_PATH);
+            ESP_LOGW(TAG, "can't open %s; events stay in RAM", path);
             s_file_warned = true;
         }
         return;
@@ -202,6 +206,24 @@ static void flush_events(void)
         fprintf(f, "%lld\t%s\t%s\n", (long long)ev.unix_time, ev.kind, ev.text);
     }
     fclose(f);
+}
+
+/* Free space in /assets, where the event log falls back to: an event when it
+ * runs low. */
+static void check_space(void)
+{
+    size_t total = 0, used = 0;
+    const int32_t free_kb = esp_spiffs_info("assets", &total, &used) == ESP_OK && total >= used
+                          ? (int32_t)((total - used) / 1024) : -1;
+    if (free_kb >= 0 && free_kb < SPACE_LOW_KB && !s_space_low) {
+        s_space_low = true;
+        event("space", "only %ld KB free in /assets (of %u KB)", (long)free_kb, (unsigned)(total / 1024));
+    } else if (free_kb > SPACE_OK_KB) {
+        s_space_low = false;
+    }
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_h.assets_free_kb = free_kb;
+    xSemaphoreGive(s_mux);
 }
 
 static void day_summary(void)
@@ -539,15 +561,9 @@ void outdoor_health_tick(void)
     const uint8_t old = s_h.channel;
     const uint8_t ch = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.primary : old;
 
-    /* free space where the event log and, later, the store live */
-    size_t total = 0, used = 0;
-    const int32_t free_kb = esp_spiffs_info("assets", &total, &used) == ESP_OK && total >= used
-                          ? (int32_t)((total - used) / 1024) : -1;
-    if (free_kb >= 0 && free_kb < SPACE_LOW_KB && !s_space_low) {
-        s_space_low = true;
-        event("space", "only %ld KB free in /assets (of %u KB)", (long)free_kb, (unsigned)(total / 1024));
-    } else if (free_kb > SPACE_OK_KB) {
-        s_space_low = false;
+    /* free space in /assets: here, unless the SD card's task does the file work */
+    if (!s_io_elsewhere) {
+        check_space();
     }
 
     /* the readings store: why it can't use flash, or flash writes failing */
@@ -568,7 +584,6 @@ void outdoor_health_tick(void)
 
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_h.status = status;
-    s_h.assets_free_kb = free_kb;
     if (ch != old) {
         s_h.channel = ch;
         s_h.channel_changes += old != 0;
@@ -578,7 +593,23 @@ void outdoor_health_tick(void)
         event("channel", "the display moved from channel %u to %u", old, ch);
     }
 
-    flush_events();
+    if (!s_io_elsewhere) {
+        flush_events(OUTDOOR_LOG_PATH);
+    }
+}
+
+void outdoor_link_io_elsewhere(bool yes)
+{
+    s_io_elsewhere = yes;
+}
+
+void outdoor_link_io(const char *events_path)
+{
+    if (s_mux == NULL) {
+        return;                         /* the link isn't running: nothing to write */
+    }
+    check_space();
+    flush_events(events_path != NULL ? events_path : OUTDOOR_LOG_PATH);
 }
 
 void outdoor_link_health(outdoor_health_t *out)

@@ -50,7 +50,8 @@ chmod 0600 /etc/ws-pull/password
 
 install -m 0644 "$here/ws-pull.service" "$here/ws-pull.timer" /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now ws-pull.timer
+systemctl enable ws-pull.timer
+systemctl restart ws-pull.timer          # an update's new schedule takes effect now
 
 echo
 echo "Installed. The display: $(grep -E '^url *=' /etc/ws-pull/ws-pull.conf)"

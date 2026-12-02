@@ -130,6 +130,11 @@ static uint8_t check_of(const readings_slot_t *s)
     return esp_rom_crc8_le(0, (const uint8_t *)s, offsetof(readings_slot_t, check));
 }
 
+bool readings_store_slot_ok(const readings_slot_t *s)
+{
+    return s->ts != 0 && s->ts % READINGS_SLOT_S == 0 && s->check == check_of(s);
+}
+
 static bool marked(uint32_t pos)
 {
     return s_unwritten[pos / 32] & 1u << (pos % 32);

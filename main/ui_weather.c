@@ -31,6 +31,7 @@
 #include "freertos/task.h"
 #include "outdoor_link.h"
 #include "readings_store.h"
+#include "sd_card.h"
 #include "settings.h"
 #include "theme.h"
 #include "ui_scale.h"
@@ -104,6 +105,8 @@ typedef struct {
     const char *data, *write, *writing, *all_written, *last_written, *never_written;  /* %s: a time */
     const char *write_failing, *not_kept, *write_hint;                     /* %s: why */
     const char *save_settings, *safe_off, *write_failed;                   /* the top bar */
+    /* the SD card, in sd_card_state_t order; OK: %s free, %s the last copy; the others: %s why */
+    const char *card[5];
 } strings_t;
 
 /* frame and counts take the same arguments, in the same order, in both: the
@@ -174,6 +177,10 @@ static const strings_t k_en = {
     .save_settings = "Save settings",
     .safe_off = "Safe to switch off",
     .write_failed = "Saving failed",
+    .card = { "SD card: checking...", "SD card: none",
+              "SD card can't be used (%s): it needs FAT32, formatted on a PC",
+              "SD card: OK · %s free · last copy %s",
+              "SD card failed (%s): trying again every 5 min" },
 };
 
 static const strings_t k_pl = {
@@ -245,6 +252,10 @@ static const strings_t k_pl = {
     .save_settings = "Zapisz ustawienia",
     .safe_off = "Można wyłączyć",
     .write_failed = "Zapis nie udał się",
+    .card = { "Karta SD: sprawdzanie...", "Karta SD: brak",
+              "Karty SD nie można użyć (%s): wymaga FAT32, sformatowanej na komputerze",
+              "Karta SD: OK · wolne %s · ostatnia kopia %s",
+              "Błąd karty SD (%s): ponowna próba co 5 min" },
 };
 
 static const strings_t *S(void)
@@ -267,7 +278,7 @@ static struct {
     uint16_t interval_s;
     bool indoor_on, dirty;
     /* the readings' part */
-    lv_obj_t *store;
+    lv_obj_t *store, *card;
 } s_tab;
 
 /* "Save weather data" running in its task; outlives the overlay */
@@ -325,6 +336,39 @@ static void dur(char *buf, size_t n, int64_t s)
     }
 }
 
+/* the SD card's line: its state, free space and the last copy */
+static void show_card(void)
+{
+    sd_card_info_t sd;
+    sd_card_info(&sd);
+    if (s_tab.card == NULL || (unsigned)sd.state >= sizeof(S()->card) / sizeof(S()->card[0])) {
+        return;
+    }
+    const char *fmt = S()->card[sd.state];
+    char buf[200];
+    lv_color_t col = COL_DIM;
+    if (sd.state == SD_CARD_OK) {
+        char space[16], t[8] = "-";
+        const uint32_t gb10 = (uint32_t)(((uint64_t)sd.free_mb * 10 + 512) / 1024);   /* tenths, rounded */
+        snprintf(space, sizeof(space), "%lu.%lu GB", (unsigned long)(gb10 / 10), (unsigned long)(gb10 % 10));
+        const time_t now = time(NULL);
+        if (sd.copied_us != 0 && now >= CLOCK_VALID_FROM) {
+            const time_t when = now - (time_t)((esp_timer_get_time() - sd.copied_us) / 1000000);
+            struct tm tm;
+            localtime_r(&when, &tm);
+            snprintf(t, sizeof(t), "%02d:%02d", tm.tm_hour, tm.tm_min);
+        }
+        snprintf(buf, sizeof(buf), fmt, space, t);
+    } else {
+        snprintf(buf, sizeof(buf), fmt, sd.why);
+        if (sd.state == SD_CARD_UNREADABLE || sd.state == SD_CARD_FAILED) {
+            col = COL_BAD;
+        }
+    }
+    lv_label_set_text(s_tab.card, buf);
+    lv_obj_set_style_text_color(s_tab.card, col, 0);
+}
+
 /* the readings' line: everything in flash, or since when not */
 static void show_store(void)
 {
@@ -362,6 +406,7 @@ static void show_store(void)
     }
     lv_label_set_text(s_tab.store, buf);
     lv_obj_set_style_text_color(s_tab.store, col, 0);
+    show_card();
 }
 
 static void refresh(lv_timer_t *timer)
@@ -801,6 +846,7 @@ static void data_part(lv_obj_t *box)
     lv_obj_set_style_pad_top(head, UISY(14), 0);
     lv_label_set_text(head, str->data);
     s_tab.store = text(box, UIFONT(&font_pl_16, &font_pl_10), COL_DIM);
+    s_tab.card = text(box, UIFONT(&font_pl_16, &font_pl_10), COL_DIM);
     lv_label_set_text(text(box, UIFONT(&font_pl_14, &font_pl_8), COL_DIM), str->write_hint);
 }
 

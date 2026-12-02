@@ -1,5 +1,6 @@
-# ws-pull: 5 minutes after boot and at every full hour. A full hour that
-# passed during suspend runs right after waking up.
+# ws-pull: 5 minutes after boot and at 10 past every hour, when the slots up
+# to the full hour are complete (their indoor means included). A run missed
+# during suspend runs right after waking up.
 # Next runs: systemctl list-timers ws-pull.timer
 
 [Unit]
@@ -7,7 +8,7 @@ Description=Weather station: copy the readings from the display every hour
 
 [Timer]
 OnBootSec=5min
-OnCalendar=hourly
+OnCalendar=*-*-* *:10:00
 AccuracySec=1min
 
 [Install]

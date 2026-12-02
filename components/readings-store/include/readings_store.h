@@ -50,6 +50,10 @@ typedef struct {
     uint8_t  check;            /* CRC-8 of the bytes before it */
 } readings_slot_t;
 
+/* A record as stored, kept elsewhere (the SD card's copies): true when it's
+ * in use (ts not 0, on the grid) and its CRC matches. */
+bool readings_store_slot_ok(const readings_slot_t *s);
+
 /* Once at boot: reads the partition into RAM. Without the partition (its
  * partition table not flashed) the readings stay in RAM. */
 void readings_store_init(void);
