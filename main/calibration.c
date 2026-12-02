@@ -4,6 +4,9 @@
  *
  *  - Offsets for the outdoor SHT40 and the indoor sensor; none for the
  *    BME280's humidity, which isn't shown (open decision #6).
+ *  - Indoors, a temperature offset also moves the humidity: the sensor's
+ *    air is warmed by the display, so its humidity is recalculated for the
+ *    room's temperature at the same water content (2026-12-03).
  *  - Pressure at sea level with the usual barometric formula, from the
  *    station's altitude and the outdoor temperature:
  *    p0 = p * (1 - 0.0065 h / (T + 0.0065 h + 273.15)) ^ -5.257
@@ -55,8 +58,27 @@ void calibration_apply(const calibration_t *c, readings_slot_t *s)
     }
 }
 
+/* the saturation vapour pressure's temperature part (Magnus, the
+ * coefficients in Sensirion's dew-point note; its 6.112 hPa cancels in the
+ * ratio below) */
+static double vapour(double t_c)
+{
+    return exp(17.62 * t_c / (243.12 + t_c));
+}
+
 void calibration_indoor(const calibration_t *c, int16_t *t, uint16_t *rh)
 {
+    const int16_t measured = *t;
     *t = (int16_t)(*t + c->in_t);
-    *rh = humidity((int32_t)*rh + c->in_rh);
+    int32_t h = *rh;
+    if (c->in_t != 0) {
+        /* The indoor sensor sits in air warmed by the display, so its
+           temperature offset is mostly that warmth (2026-12-03: 1.6 °C in
+           the housing). The air holds the same water at the room's
+           temperature, where its relative humidity is higher by the
+           ratio of saturation pressures. The humidity offset then only
+           corrects the sensor itself. */
+        h = (int32_t)lround(h * vapour(measured / 100.0) / vapour(*t / 100.0));
+    }
+    *rh = humidity(h + c->in_rh);
 }
