@@ -61,6 +61,10 @@ size_t outdoor_link_events(outdoor_event_t *out, size_t max);
  * the same log. Any task; serial log only while the link isn't running. */
 void outdoor_link_event(const char *kind, const char *text);
 
+/* The events in RAM gone, those not yet in a file too ("Clear weather
+ * data"; the files are the SD card task's: sd_card_clear()). Any task. */
+void outdoor_link_events_clear(void);
+
 /* A firmware image for the outdoor unit, uploaded on the weather station
  * page and offered in the replies until the outdoor unit runs it
  * (outdoor_ota.c). Kept in the display's spare app slot: it survives a

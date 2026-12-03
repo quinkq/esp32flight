@@ -33,6 +33,8 @@ typedef struct {
     uint32_t free_mb, total_mb;         /* SD_CARD_OK */
     int64_t  copied_us;                 /* esp_timer time of the last copy into the card; 0: none since the start */
     char     why[48];                   /* SD_CARD_UNREADABLE, SD_CARD_FAILED */
+    uint32_t data_gen;                  /* goes up each time the card's weather data is cleared */
+    bool     clear_pending;             /* asked to clear, the card not mounted yet */
     /* the serial log */
     bool     log_on;
     uint32_t log_files;
@@ -51,6 +53,13 @@ void sd_card_start(void);
 
 /* A copy of the current state. Any task. */
 void sd_card_info(sd_card_info_t *out);
+
+/* "Clear weather data", after readings_store_clear() and
+ * outdoor_link_events_clear(): the event log's files in /assets go at the
+ * task's next tick (within 5 s), the card's month files and event logs as
+ * soon as it's mounted (now, or when it's back, unless the display restarts
+ * first). The serial log stays. Any task. */
+void sd_card_clear(void);
 
 /* The serial log's switch, from the web page: saved, so it stays on across
  * restarts until switched off. Switching it on starts afresh (the old files

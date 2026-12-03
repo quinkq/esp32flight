@@ -78,6 +78,12 @@ void readings_store_flush(void);
  * it often; never while someone waits for a quick answer. */
 void readings_store_flush_due(void);
 
+/* Everything gone, RAM and the partition ("Clear weather data" on the web
+ * page, for a clean start at the setup). Change numbers carry on, so a
+ * client's token stays valid. Erasing takes up to ~1 s. False when a sector
+ * couldn't be erased (its old data would come back at the next start). */
+bool readings_store_clear(void);
+
 /* A copy of the newest slot with outdoor readings; false while there's none. */
 bool readings_store_latest(readings_slot_t *out);
 

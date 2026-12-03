@@ -23,6 +23,8 @@
  *                                      first brings the SD card's slots from there (a year at most)
  *   GET /api/readings/month?m=YYYY-MM&raw=1
  *                                      a UTC month from the SD card, CSV, as a download
+ *   POST /api/readings/clear           every stored reading and the event log gone (display and
+ *                                      SD card), for a clean start; settings and pairing stay
  *   GET/POST /api/weather-station/settings
  *                                      the weather station settings, JSON; the keys are never
  *                                      sent back. A new pairing or link switch restarts the display.
@@ -55,12 +57,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "indoor.h"
+#include "lvgl_port.h"
 #include "outdoor_link.h"
 #include "readings_store.h"
 #include "screen_remote.h"
 #include "sd_card.h"
 #include "sdkconfig.h"
 #include "settings.h"
+#include "ui_weather_view.h"
 #include "web_server.h"
 #include "ws_link.h"
 #include "ws_settings.h"
@@ -97,6 +101,7 @@ static const char OUTDOOR_HTML[] =
 "input{background:#14231b;color:#e7f2ea;border:1px solid #23402f;border-radius:6px;padding:4px 6px;font-size:14px}"
 "input[type=number]{width:90px}input.w{width:230px}"
 "button{background:#5dd39e;color:#0c1510;border:0;border-radius:8px;padding:8px 18px;font-size:15px;cursor:pointer}"
+"button.danger{background:#ff6b6b}"
 "</style></head><body>"
 "<h1>Weather station</h1>"
 "<div class='dim'><a href='/'>&larr; panel</a> &middot; <a href='/screen'>the display's screen</a>"
@@ -107,6 +112,9 @@ static const char OUTDOOR_HTML[] =
 "<p id='frame'></p><p id='counts'></p><p id='sd'></p>"
 "<p class=dim>A month of readings from the SD card, as CSV: <input type=month id='mo'> "
 "<button type=button onclick='dlMonth()'>Download</button></p>"
+"<p><button type=button class=danger onclick='clearData()'>Clear weather data</button> <span id='cl_msg'></span></p>"
+"<div class=dim>For a clean start at the setup: deletes every stored reading and the event log, on the display "
+"and on the SD card. Settings, the pairing and the display log stay. It can't be undone.</div>"
 "<h3>Recent events</h3><table id='ev'></table>"
 "<h3>Outdoor unit firmware</h3>"
 "<p id='fw_st'>&hellip;</p>"
@@ -241,6 +249,12 @@ static const char OUTDOOR_HTML[] =
 "if(a.restart){$('s_msg').textContent='Saved. The display restarts; this page reloads in 20 s.';setTimeout(()=>location.reload(),20000);}"
 "else{$('s_msg').textContent='Saved.';load();}return false;}"
 "function dlMonth(){const m=$('mo').value;if(m)location.href='/api/readings/month?m='+m;}"
+"async function clearData(){if(!confirm('Delete all stored weather data (readings and events) on the display "
+"and the SD card? This cannot be undone.'))return;$('cl_msg').textContent='clearing...';let r;"
+"try{r=await fetch('/api/readings/clear',{method:'POST'});}catch(e){$('cl_msg').textContent='display not reachable';return;}"
+"if(!r.ok){$('cl_msg').innerHTML='<span class=bad>failed: '+r.status+'</span>';return;}const a=await r.json();"
+"$('cl_msg').innerHTML=(a.flash_ok?'<span class=ok>cleared</span>':'<span class=bad>cleared, but a flash sector "
+"could not be erased</span>')+(a.sd=='clearing'?'':' &middot; the SD card: '+esc(a.sd));tick();}"
 "$('mo').value=new Date().toISOString().slice(0,7);"
 "tick();setInterval(tick,10000);load();"
 "</script></body></html>";
@@ -608,6 +622,33 @@ static esp_err_t sd_log_get(httpd_req_t *req)
         return ESP_FAIL;
     }
     return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+/* POST /api/readings/clear: every stored reading and the event log gone, on
+ * the display and the SD card, for a clean start at the setup (the user,
+ * 2026-12-03). Settings, pairing and the serial log stay. */
+static esp_err_t clear_post(httpd_req_t *req)
+{
+    if (!auth_ok(req)) {
+        return require_auth(req);
+    }
+    const bool flash_ok = readings_store_clear();
+    outdoor_link_events_clear();
+    sd_card_clear();
+    outdoor_link_event("data", flash_ok ? "weather data cleared"
+                                        : "weather data cleared, but a flash sector couldn't be erased: "
+                                          "older readings may come back at the next start");
+    if (lvgl_port_lock(1000)) {
+        ui_weather_view_refresh();
+        lvgl_port_unlock();
+    }
+    sd_card_info_t sd;
+    sd_card_info(&sd);
+    char out[96];
+    snprintf(out, sizeof(out), "{\"cleared\":true,\"flash_ok\":%s,\"sd\":\"%s\"}", flash_ok ? "true" : "false",
+             sd.state == SD_CARD_OK ? "clearing" : "when the card is back");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
 }
 
 /* The serial log's switch: POST /api/sd/log?on=1 or ?on=0 */
@@ -1244,6 +1285,7 @@ void weather_http_register(httpd_handle_t server)
         { .uri = "/api/readings", .method = HTTP_GET, .handler = readings_api_get },
         { .uri = "/api/readings/history", .method = HTTP_GET, .handler = history_get },
         { .uri = "/api/readings/month", .method = HTTP_GET, .handler = month_get },
+        { .uri = "/api/readings/clear", .method = HTTP_POST, .handler = clear_post },
         { .uri = "/api/weather-station/settings", .method = HTTP_GET, .handler = ws_settings_api_get },
         { .uri = "/api/weather-station/settings", .method = HTTP_POST, .handler = ws_settings_api_post },
         { .uri = "/screen", .method = HTTP_GET, .handler = screen_page_get },

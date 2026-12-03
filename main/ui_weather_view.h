@@ -13,6 +13,9 @@ void ui_weather_view_build(lv_obj_t *scr, lv_coord_t x, lv_coord_t y, lv_coord_t
 /* Shown or hidden; it refreshes itself every minute while shown. */
 void ui_weather_view_show(bool shown);
 
+/* Drawn again now, if shown (after "Clear weather data"). */
+void ui_weather_view_refresh(void);
+
 /* In ui.c: the right panel to the weather view (taps on the screensaver's and
  * the header's weather fields). */
 void ui_show_weather_view(void);

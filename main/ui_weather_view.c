@@ -159,6 +159,7 @@ static struct {
     acc_t *acc;                            /* PSRAM */
     mm_t mm;
     uint32_t base;                         /* the window it was read for; 0: none */
+    uint32_t gen;                          /* the card's data_gen then: a clear makes it stale */
     int64_t read_us;
     bool busy;
 } s_card;
@@ -514,6 +515,8 @@ static void render(void);
 static void card_task(void *arg)
 {
     const uint32_t base = (uint32_t)(uintptr_t)arg;
+    sd_card_info_t sd;
+    sd_card_info(&sd);
     acc_t *acc = heap_caps_calloc(1, sizeof(acc_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     mm_t *mm = heap_caps_calloc(1, sizeof(mm_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     esp_err_t err = ESP_ERR_NO_MEM;
@@ -528,6 +531,7 @@ static void card_task(void *arg)
             memcpy(s_card.acc, acc, sizeof(acc_t));
             s_card.mm = *mm;
             s_card.base = base;
+            s_card.gen = sd.data_gen;
             s_card.read_us = esp_timer_get_time();
             if (s_v.shown && s_v.range == 2) {
                 render();
@@ -557,7 +561,8 @@ static bool month_from_card(uint32_t base)
             return false;
         }
     }
-    const bool fresh = s_card.base == base && esp_timer_get_time() - s_card.read_us < CARD_REFRESH_US;
+    const bool same = s_card.base == base && s_card.gen == sd.data_gen;
+    const bool fresh = same && esp_timer_get_time() - s_card.read_us < CARD_REFRESH_US;
     if (!fresh && !s_card.busy) {
         s_card.busy = true;
         if (xTaskCreateWithCaps(card_task, "wx_card", CARD_STACK, (void *)(uintptr_t)base, 2, NULL,
@@ -565,7 +570,7 @@ static bool month_from_card(uint32_t base)
             s_card.busy = false;
         }
     }
-    if (s_card.base != base) {
+    if (!same) {
         return false;
     }
     memcpy(s_v.acc, s_card.acc, sizeof(acc_t));
@@ -1100,4 +1105,9 @@ void ui_weather_view_show(bool shown)
         lv_obj_add_flag(s_v.panel, LV_OBJ_FLAG_HIDDEN);
         lv_timer_pause(s_v.timer);
     }
+}
+
+void ui_weather_view_refresh(void)
+{
+    render();   /* nothing while hidden */
 }

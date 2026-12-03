@@ -457,6 +457,41 @@ static void before_restart(void)
     flush(pdMS_TO_TICKS(RESTART_WAIT_MS));
 }
 
+bool readings_store_clear(void)
+{
+    if (s_ram == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_flash, portMAX_DELAY);   /* no write running meanwhile */
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    memset(s_ram, 0, READINGS_SLOTS * sizeof(*s_ram));
+    memset(s_changed, 0, READINGS_SLOTS * sizeof(*s_changed));
+    memset(s_unwritten, 0, sizeof(s_unwritten));
+    s_n_unwritten = 0;
+    s_dirty_us = 0;
+    s_newest = 0;
+    s_sums = (sums_t){ 0 };
+    const bool flash = s_state == READINGS_FLASH;
+    xSemaphoreGive(s_mux);
+    bool ok = true;
+    if (flash) {
+        for (int p = 0; p < PHYS; p++) {
+            if (s_owner[p] >= 0 || !s_blank[p]) {
+                ok = erase(p) && ok;
+            }
+            s_owner[p] = -1;
+        }
+        memset(s_where, -1, sizeof(s_where));
+    }
+    xSemaphoreGive(s_flash);
+    if (ok) {
+        ESP_LOGI(TAG, "cleared: RAM%s", flash ? " and the partition" : "");
+    } else {
+        ESP_LOGW(TAG, "cleared in RAM, but a sector of the partition couldn't be erased");
+    }
+    return ok;
+}
+
 bool readings_store_latest(readings_slot_t *out)
 {
     if (s_ram == NULL) {

@@ -123,6 +123,7 @@ static char *s_ring;                 /* LOG_RING_BYTES, PSRAM */
 static size_t s_ring_head, s_ring_len;
 static uint32_t s_ring_dropped;
 static vprintf_like_t s_prev_vprintf;
+static volatile bool s_clear_assets, s_clear_card;   /* "Clear weather data" asked for */
 static volatile bool s_capture;      /* lines go into the ring */
 static volatile bool s_log_wanted;   /* the switch */
 static volatile bool s_log_fresh;    /* just switched on: the old files go */
@@ -496,6 +497,54 @@ static bool copy_changes(int *err)
     return true;
 }
 
+/* "Clear weather data" on the card: every year's month files and event log
+ * (the serial log in LOG stays); empty year folders go too */
+static void clear_card(void)
+{
+    int years[32], ny = 0;
+    unsigned files = 0;
+    DIR *d = opendir(ROOT_DIR);
+    if (d != NULL) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && ny < (int)(sizeof(years) / sizeof(years[0]))) {
+            char *end;
+            const long y = strtol(e->d_name, &end, 10);
+            if (end != e->d_name && *end == '\0' && y >= 2000 && y <= 2200) {
+                years[ny++] = (int)y;
+            }
+        }
+        closedir(d);
+    }
+    for (int i = 0; i < ny; i++) {
+        char dir[24], path[40], names[16][13];
+        int nn = 0;
+        snprintf(dir, sizeof(dir), ROOT_DIR "/%04d", years[i]);
+        DIR *yd = opendir(dir);
+        if (yd == NULL) {
+            continue;
+        }
+        struct dirent *e;
+        while ((e = readdir(yd)) != NULL && nn < 16) {
+            const size_t len = strlen(e->d_name);
+            if ((len > 4 && strcmp(e->d_name + len - 4, ".BIN") == 0) || strcmp(e->d_name, "EVENTS.TSV") == 0) {
+                strlcpy(names[nn++], e->d_name, sizeof(names[0]));
+            }
+        }
+        closedir(yd);
+        for (int k = 0; k < nn; k++) {
+            snprintf(path, sizeof(path), "%s/%s", dir, names[k]);
+            files += unlink(path) == 0;
+        }
+        rmdir(dir);                        /* only when empty */
+    }
+    s_cursor[0] = '\0';                    /* the store's (now empty) contents from scratch */
+    s_events_year = 0;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_info.data_gen++;
+    xSemaphoreGive(s_mux);
+    ESP_LOGI(TAG, "weather data cleared on the card: %u files", files);
+}
+
 /* ---- 2. the event log ---- */
 
 static void events_io(void)
@@ -723,6 +772,15 @@ static void sd_task(void *arg)
                 next_try = esp_timer_get_time() + RETRY_US;
             }
         }
+        if (s_clear_assets) {              /* "Clear weather data": the event log's files here */
+            s_clear_assets = false;
+            unlink(OUTDOOR_LOG_PATH);
+            unlink(OUTDOOR_LOG_OLD_PATH);
+        }
+        if (s_card != NULL && s_clear_card) {
+            s_clear_card = false;
+            clear_card();
+        }
         int err = 0;
         if (s_card != NULL && (tick % COPY_EVERY == 0 || s_cursor[0] == '\0') && !copy_changes(&err)) {
             fail(err);
@@ -873,6 +931,13 @@ void sd_card_info(sd_card_info_t *out)
     }
     out->log_on = s_log_wanted;
     out->log_dropped = ring_dropped();
+    out->clear_pending = s_clear_card;
+}
+
+void sd_card_clear(void)
+{
+    s_clear_card = true;
+    s_clear_assets = true;
 }
 
 esp_err_t sd_card_log_set(bool on)

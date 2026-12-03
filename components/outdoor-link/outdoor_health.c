@@ -632,6 +632,18 @@ void outdoor_link_event(const char *kind, const char *text)
     event(kind, "%s", text);
 }
 
+void outdoor_link_events_clear(void)
+{
+    if (s_mux == NULL || s_ev == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_ev_next = 0;
+    s_ev_count = 0;
+    s_ev_unwritten = 0;
+    xSemaphoreGive(s_mux);
+}
+
 size_t outdoor_link_events(outdoor_event_t *out, size_t max)
 {
     if (s_mux == NULL || s_ev == NULL) {
