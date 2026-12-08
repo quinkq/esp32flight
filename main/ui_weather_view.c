@@ -53,6 +53,7 @@
 #include "theme.h"
 #include "ui_scale.h"
 #include "ui_weather_temp.h"
+#include "ws_settings.h"
 
 #define COL_PANEL  (app_theme()->panel)
 #define COL_ROW    (app_theme()->row)
@@ -698,6 +699,28 @@ static void render_x(uint32_t first, uint32_t last)
     }
 }
 
+/* Readings further apart than the chart's points (an interval over 15
+ * minutes in the 1-day chart, over an hour in the 7-day one) leave empty
+ * points between them, and LVGL draws only segments between neighbours: at
+ * 30 minutes the 1-day chart showed no outdoor line at all (found 2026-12-08
+ * at the parents' place). Gaps up to max_span points get a straight line;
+ * longer ones are missed readings and stay gaps. */
+static void bridge(lv_coord_t *ys, int points, int max_span)
+{
+    int last = -1;
+    for (int i = 0; i < points; i++) {
+        if (ys[i] == LV_CHART_POINT_NONE) {
+            continue;
+        }
+        if (last >= 0 && i - last > 1 && i - last <= max_span) {
+            for (int k = last + 1; k < i; k++) {
+                ys[k] = (lv_coord_t)(ys[last] + (int32_t)(ys[i] - ys[last]) * (k - last) / (i - last));
+            }
+        }
+        last = i;
+    }
+}
+
 static void render_chart(time_t now, const calibration_t *cal)
 {
     static const int k_points[3] = { DAY_POINTS, WEEK_POINTS, MONTH_POINTS };
@@ -764,6 +787,12 @@ static void render_chart(time_t now, const calibration_t *cal)
         nice_range(third, any[third], lo[third], hi[third], &pa, &pb);
     }
 
+    /* the outdoor unit's readings are an interval apart, plus a point for
+       the slots' jitter (the nearest-slot rule); indoor is sampled every minute */
+    ws_settings_t cfg;
+    ws_settings_get(&cfg);
+    const int max_span = (int)(((uint32_t)cfg.interval_s + step) / step);
+
     lv_chart_set_point_count(s_v.chart, points);
     for (int q = 0; q < N_Q; q++) {
         const int side = s_v.axis_q[1] == q || q == third;
@@ -787,6 +816,9 @@ static void render_chart(time_t now, const calibration_t *cal)
                     v = ra[1] + (v - pa) * (rb[1] - ra[1]) / (pb - pa);
                 }
                 ys[i] = (lv_coord_t)v;
+            }
+            if (on && w == OUT) {
+                bridge(ys, points, max_span);
             }
         }
     }
